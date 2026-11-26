@@ -1,0 +1,139 @@
+### Per-lap statistics: register runners, query stats, correct, re-query.
+### Default single race. Start with a fresh server (in-memory store).
+
+### 0) Health
+GET http://localhost:8000/health
+
+### 1a) Register runner-a: both lap durations unique (10000, 15000)
+POST http://localhost:8000/runners
+Content-Type: application/json
+
+{
+  "runner_id": "runner-a",
+  "start_time_ms": 0,
+  "total_laps": 2,
+  "min_lap_ms": 10000,
+  "max_lap_ms": 20000,
+  "readings_ms": [10000, 25000]
+}
+
+### 1b) Register runner-b: lap1 duration varies; lap2 always 18000 even
+###     though both lap-2 endpoints vary ([10,28] vs [19,37] x1000).
+POST http://localhost:8000/runners
+Content-Type: application/json
+
+{
+  "runner_id": "runner-b",
+  "start_time_ms": 0,
+  "total_laps": 2,
+  "min_lap_ms": 10000,
+  "max_lap_ms": 20000,
+  "readings_ms": [10000, 19000, 28000, 37000]
+}
+
+### 1c) Register runner-c: no complete feasible sequence -> pending all laps
+POST http://localhost:8000/runners
+Content-Type: application/json
+
+{
+  "runner_id": "runner-c",
+  "start_time_ms": 0,
+  "total_laps": 2,
+  "min_lap_ms": 10000,
+  "max_lap_ms": 20000,
+  "readings_ms": [10000, 999000]
+}
+
+### 1d) Register runner-d with one judge measurement -> durations 10000,12000
+POST http://localhost:8000/runners
+Content-Type: application/json
+
+{
+  "runner_id": "runner-d",
+  "start_time_ms": 0,
+  "total_laps": 2,
+  "min_lap_ms": 10000,
+  "max_lap_ms": 20000,
+  "readings_ms": [22000],
+  "manual_times": [{"lap": 1, "time_ms": 10000}]
+}
+
+### 2) STATISTICS BEFORE CORRECTION
+###    lap1: samples 2 (a,d), pending 2 (b,c), average 10000
+###    lap2: samples 3 (a,b,d), pending 1 (c), average 15000
+GET http://localhost:8000/stats
+
+### 2b) Same data, one lap only
+GET http://localhost:8000/stats/laps/2
+
+### 3) Judge replaces runner-c's ENTIRE manual document (chip readings unchanged)
+PUT http://localhost:8000/runners/runner-c/manual-times
+Content-Type: application/json
+
+{
+  "manual_times": [{"lap": 2, "time_ms": 25000}]
+}
+
+### 3b) Alternative body styles for the same replacement
+###     bare lap->time map:
+### PUT http://localhost:8000/runners/runner-c/manual-times
+### Content-Type: application/json
+### {"2": 25000}
+
+### 4) STATISTICS AFTER CORRECTING runner-c
+###    lap1: samples 3, pending 1, average 10000
+###    lap2: samples 4, pending 0, average 15000
+GET http://localhost:8000/stats
+
+### 5) Withdraw runner-d's manual measurements: empty object means withdraw.
+###    Afterwards d has no complete sequence and is pending on both laps.
+PUT http://localhost:8000/runners/runner-d/manual-times
+Content-Type: application/json
+
+{}
+
+### 5b) Empty body / null / DELETE also withdraw:
+### PUT http://localhost:8000/runners/runner-d/manual-times
+### DELETE http://localhost:8000/runners/runner-d/manual-times
+
+### 6) STATISTICS AFTER WITHDRAWAL
+###    lap1: samples 2 (a,c), pending 2 (b,d), average 10000
+###    lap2: samples 3 (a,b,c), pending 1 (d), average 16000
+GET http://localhost:8000/stats
+
+### 7) Inspect one runner's per-lap counted/pending contributions
+GET http://localhost:8000/runners/runner-b
+
+### 8) Asynchronous correction (202 + job poll); stats stay on the old result
+###    while the job is queued/processing and switch atomically on "applied".
+POST http://localhost:8000/runners/runner-c/corrections
+Content-Type: application/json
+
+{
+  "manual_times": {"2": 25000}
+}
+
+### 8b) Poll the job id returned above
+GET http://localhost:8000/corrections/<job_id>
+
+### 9) Explicit race-scoped variants
+POST http://localhost:8000/races
+Content-Type: application/json
+
+{"race_id": "heat-final", "total_laps": 2}
+
+###
+POST http://localhost:8000/races/heat-final/runners
+Content-Type: application/json
+
+{
+  "runner_id": "runner-a",
+  "start_time_ms": 0,
+  "total_laps": 2,
+  "min_lap_ms": 10000,
+  "max_lap_ms": 20000,
+  "readings_ms": [10000, 25000]
+}
+
+###
+GET http://localhost:8000/races/heat-final/stats

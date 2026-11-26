@@ -8,6 +8,7 @@ each lap linear in the number of readings.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import deque
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -18,6 +19,11 @@ MAX_LAPS = 50
 STATUS_UNIQUE = "finish_time_unique"
 STATUS_MULTIPLE = "multiple_finish_times"
 STATUS_PENDING = "pending_review"
+
+LAP_COUNTED = "counted"
+LAP_PENDING = "pending_review"
+REASON_NO_SEQUENCE = "NO_FEASIBLE_COMPLETE_SEQUENCE"
+REASON_DURATION_VARIES = "LAP_DURATION_NOT_UNIQUE"
 
 
 class ReconcileInputError(ValueError):
@@ -252,6 +258,19 @@ def reconcile(
     final_ways = ways[n]
     reachable = [j for j, count in enumerate(final_ways) if count > 0]
 
+    # Per-lap statistical eligibility: a runner counts for lap k iff the lap
+    # duration is identical on *every* feasible complete sequence.  Computed
+    # without enumerating sequences (backward viability + predecessor extrema).
+    lap_contributions = analyze_lap_contributions(
+        layers,
+        ways,
+        parent_min,
+        parent_max,
+        total_laps=n,
+        low=low,
+        high=high,
+    )
+
     base: dict[str, Any] = {
         "runner_id": runner_id,
         "start_time_ms": start,
@@ -260,6 +279,7 @@ def reconcile(
         "raw_reading_count": len(readings_ms),
         "distinct_reading_count": len(readings),
         "manual_laps": sorted(manual),
+        "lap_contributions": lap_contributions,
         "limits": {"max_readings": MAX_READINGS, "max_laps": MAX_LAPS},
     }
 
@@ -400,6 +420,149 @@ def reconcile(
         }
     )
     return base
+
+
+def analyze_lap_contributions(
+    layers: Sequence[Sequence[int]],
+    ways: Sequence[Sequence[int]],
+    parent_min: Sequence[Sequence[int]],
+    parent_max: Sequence[Sequence[int]],
+    *,
+    total_laps: int,
+    low: int,
+    high: int,
+) -> list[dict[str, Any]]:
+    """Determine each lap's unique duration across all complete sequences.
+
+    A lap is *counted* for a runner exactly when every feasible complete
+    crossing sequence has the same duration ``t_k - t_{k-1}`` for that lap.
+    Different endpoint pairs are allowed as long as their difference is the
+    same (so both the entry and exit time of a lap may vary).
+
+    The check never enumerates sequences.  A backward reachability pass marks
+    states that can still reach a feasible final crossing; only edges
+    belonging to at least one complete sequence are considered.  For a fixed
+    current candidate, the forward DP's predecessor-window extrema reveal
+    whether several reachable predecessors (hence several durations at that
+    candidate) exist.  Complexity is ``O(N M log M)``.
+    """
+
+    n = total_laps
+
+    # ---------- Backward viability ----------
+    # back[k][j] is True iff layer-k state j can be extended to layer n.
+    back: list[list[bool]] = [[False] * len(layer) for layer in layers]
+    for j, count in enumerate(ways[n]):
+        if count > 0:
+            back[n][j] = True
+
+    for lap in range(n - 1, -1, -1):
+        times = layers[lap]
+        next_times = layers[lap + 1]
+        next_back = back[lap + 1]
+
+        prefix = [0] * (len(next_times) + 1)
+        for i, ok in enumerate(next_back):
+            prefix[i + 1] = prefix[i] + (1 if ok else 0)
+
+        current_back = back[lap]
+        for i, point in enumerate(times):
+            # Valid successor s: point + low <= s <= point + high and s > point.
+            lower_bound = max(point + low, point + 1)
+            upper_bound = point + high
+            left = bisect_left(next_times, lower_bound)
+            right = bisect_right(next_times, upper_bound)
+            current_back[i] = prefix[right] - prefix[left] > 0
+
+    any_complete = any(back[n])
+
+    contributions: list[dict[str, Any]] = []
+    for lap in range(1, n + 1):
+        if not any_complete:
+            contributions.append(
+                {
+                    "lap": lap,
+                    "counted": False,
+                    "eligible": False,
+                    "pending": True,
+                    "duration_unique": False,
+                    "duration_ms": None,
+                    "status": LAP_PENDING,
+                    "status_zh": "待核",
+                    "reason_code": REASON_NO_SEQUENCE,
+                    "reason_zh": "不存在完整可行过线序列",
+                }
+            )
+            continue
+
+        unique_duration: int | None = None
+        varies = False
+        viable_states = 0
+
+        current_times = layers[lap]
+        previous_times = layers[lap - 1]
+        cur_ways = ways[lap]
+        cur_back = back[lap]
+        mins = parent_min[lap]
+        maxs = parent_max[lap]
+
+        for j, current in enumerate(current_times):
+            if cur_ways[j] <= 0 or not cur_back[j]:
+                continue
+            viable_states += 1
+
+            first_parent = mins[j]
+            last_parent = maxs[j]
+            if first_parent < 0 or last_parent < 0:
+                # Defensive: a reachable state always has a predecessor.
+                varies = True
+                break
+
+            if first_parent != last_parent:
+                # Several distinct reachable predecessor timestamps feed this
+                # same crossing, so this lap already has >= 2 durations.
+                varies = True
+                break
+
+            duration = current - previous_times[first_parent]
+            if unique_duration is None:
+                unique_duration = duration
+            elif unique_duration != duration:
+                varies = True
+                break
+
+        if varies or unique_duration is None or viable_states == 0:
+            contributions.append(
+                {
+                    "lap": lap,
+                    "counted": False,
+                    "eligible": False,
+                    "pending": True,
+                    "duration_unique": False,
+                    "duration_ms": None,
+                    "status": LAP_PENDING,
+                    "status_zh": "待核",
+                    "reason_code": REASON_DURATION_VARIES,
+                    "reason_zh": "该圈耗时在不同完整可行序列中不一致",
+                }
+            )
+        else:
+            contributions.append(
+                {
+                    "lap": lap,
+                    "counted": True,
+                    "eligible": True,
+                    "pending": False,
+                    "duration_unique": True,
+                    "duration_ms": unique_duration,
+                    "status": LAP_COUNTED,
+                    "status_zh": "计入",
+                    "reason_code": None,
+                    "reason_zh": None,
+                }
+            )
+
+    return contributions
 
 
 def _pending_reason(
